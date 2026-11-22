@@ -1,0 +1,27 @@
+{
+  "name": "repodoctor",
+  "version": "0.1.0",
+  "description": "Inspect repositories for stack, runtime versions, Windows script hazards, missing env keys, and canonical commands, plus local toolchain health.",
+  "type": "module",
+  "main": "./src/index.js",
+  "bin": {
+    "repodoctor": "./bin/repodoctor.js"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "keywords": [
+    "cli",
+    "repository",
+    "diagnostics",
+    "windows",
+    "powershell",
+    "dotenv",
+    "toolchain",
+    "developer-tools"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}
