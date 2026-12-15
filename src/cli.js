@@ -4,6 +4,8 @@ import { fileURLToPath } from 'node:url';
 import { envCheck } from './env-check.js';
 import { formatEnvCheckReport, formatInspectReport } from './format.js';
 import { inspectRepo } from './inspect.js';
+import { requireInput, validId } from './runner-input.js';
+import { formatRunnerReport, matchRunners } from './runners.js';
 
 function getPackageVersion() {
   try {
@@ -21,6 +23,10 @@ Usage:
   repodoctor [repoDir] [--json]
   repodoctor inspect [repoDir] [--json]
   repodoctor env-check [--workspace <dir>] [--json]
+  repodoctor runners [repoDir] --inventory <file> [--requirements <file>] [--json]
+                     [--evidence <file> ...] [-- <executable> <args...>]
+  repodoctor runners [repoDir] --inventory <file> --rehearse <local-id>
+                     --record <new-file> [--timeout-ms <ms>] -- node --test
   repodoctor --help
   repodoctor --version
 
@@ -30,6 +36,18 @@ Commands:
                       install/build/typecheck/lint/test commands (default command).
   env-check           Audit local toolchain availability & versions, git
                       core.autocrlf, and D:\\Codex\\Projects disk/cache readiness.
+  runners             Rank offline runner facts. Dispatch requires a current,
+                      matching pass for the exact argv after --. No dispatch occurs.
+
+Runner options:
+  --inventory <file>    Version 1 JSON with local and remote runner facts
+  --requirements <file> Override job requirements with version 1 JSON
+  --evidence <file>     Verify a saved baseline, repeat for distinct runners
+  --rehearse <local-id> Run the explicit argv once, only on this compatible runner
+  --record <new-file>   Save that attempt outside the checkout, without overwriting
+  --timeout-ms <ms>     Rehearsal timeout, 1 to 600000 (default 30000)
+  -- <executable> ...   node or an absolute executable. Only --rehearse executes it.
+                        See docs/runner-intelligence.md for an offline example.
 
 Options:
   --json              Emit machine-readable JSON output
@@ -39,6 +57,67 @@ Options:
   -v, --version       Print version
 `;
 
+function runnerCommandIndex(args) {
+  const index = args.findIndex((arg) => !['--json', '--help', '-h', '--version', '-v'].includes(arg));
+  return args[index] === 'runners' ? index : -1;
+}
+
+function parseRunnerArgs(args) {
+  const split = args.indexOf('--');
+  const flags = split === -1 ? args : args.slice(0, split);
+  const argv = split === -1 ? [] : args.slice(split + 1);
+  const options = { subcommand: 'runners', json: flags.includes('--json'), argv, evidence: [] };
+  if (flags.includes('--help') || flags.includes('-h')) return { ...options, help: true };
+  if (flags.includes('--version') || flags.includes('-v')) return { ...options, version: true };
+  const keys = ['inventory', 'requirements', 'evidence', 'rehearse', 'record', 'timeout-ms'];
+  for (let i = 0; i < flags.length; i += 1) {
+    const flag = flags[i];
+    if (flag === '--json') continue;
+    if (!flag.startsWith('-')) {
+      requireInput(!options.repoDir && flag, 'invalid_arguments', 'Specify only one repository directory.');
+      options.repoDir = flag;
+      continue;
+    }
+    const [name] = flag.split('=');
+    const key = name.slice(2);
+    requireInput(name.startsWith('--') && keys.includes(key), 'invalid_arguments', 'Unknown runners option.');
+    const value = flag.includes('=') ? flag.slice(name.length + 1) : flags[++i];
+    requireInput(value && !value.startsWith('-'), 'invalid_arguments', `Provide a value for ${name}.`);
+    if (key === 'evidence') options.evidence.push(value);
+    else {
+      requireInput(!Object.hasOwn(options, key), 'invalid_arguments', `Use ${name} only once.`);
+      options[key] = value;
+    }
+  }
+  options.repoDir ??= '.';
+  requireInput(options.inventory, 'invalid_arguments', 'Provide --inventory <file>.');
+  if (options.rehearse) {
+    requireInput(validId(options.rehearse) && options.record, 'invalid_arguments',
+      'Use --rehearse <local-id> with --record <new-file>.');
+  } else {
+    requireInput(!options.record && !options['timeout-ms'], 'invalid_arguments',
+      'Use --record or --timeout-ms only with --rehearse.');
+  }
+  if (options.rehearse || options.evidence.length || split !== -1) {
+    requireInput(argv[0]?.trim() && (argv[0] !== 'node' || argv.length > 1) && !argv.some((arg) => arg.includes('\0')),
+      'missing_command', 'Provide the explicit baseline argv after --, for example -- node --test.');
+  }
+  const timeout = options['timeout-ms'] ?? '30000';
+  requireInput(/^[1-9]\d{0,5}$/.test(timeout) && Number(timeout) <= 600000, 'invalid_timeout',
+    'Use a timeout of 1 to 600000 milliseconds.');
+  options.timeoutMs = Number(timeout);
+  delete options['timeout-ms'];
+  return options;
+}
+
+function runnerError(err, json, stdout, stderr) {
+  const error = err.inputCode ? { code: err.inputCode, message: err.message }
+    : { code: err.code || 'runner_error', message: 'Check local paths, file permissions and runner inputs.' };
+  if (json) stdout.write(JSON.stringify({ schemaVersion: 1, status: 'error', error }) + '\n');
+  else stderr.write(`Error [${error.code}]: ${error.message}\nRun 'repodoctor runners --help' for usage.\n`);
+  return 1;
+}
+
 /**
  * Parse CLI arguments for repodoctor.
  *
@@ -46,6 +125,11 @@ Options:
  */
 export function parseArgs(argv) {
   const args = [...argv];
+  const runnerIndex = runnerCommandIndex(args);
+  if (runnerIndex !== -1) {
+    args.splice(runnerIndex, 1);
+    return parseRunnerArgs(args);
+  }
   let json = false;
   let help = false;
   let version = false;
@@ -141,6 +225,10 @@ export function runCli(argv, io = {}) {
   try {
     parsed = parseArgs(argv);
   } catch (err) {
+    if (runnerCommandIndex(argv) !== -1) {
+      const flags = argv.includes('--') ? argv.slice(0, argv.indexOf('--')) : argv;
+      return runnerError(err, flags.includes('--json'), stdout, stderr);
+    }
     stderr.write(`Error: ${err.message}\nRun 'repodoctor --help' for usage.\n`);
     return 1;
   }
@@ -156,6 +244,12 @@ export function runCli(argv, io = {}) {
   }
 
   try {
+    if (parsed.subcommand === 'runners') {
+      const report = matchRunners(parsed);
+      stdout.write((parsed.json ? JSON.stringify(report, null, 2) : formatRunnerReport(report)) + '\n');
+      if (parsed.rehearse && report.baseline?.status !== 'passed') return 3;
+      return report.bestRunner ? 0 : 2;
+    }
     if (parsed.subcommand === 'env-check') {
       const report = envCheck({
         ...(io.envCheckOptions || {}),
@@ -180,6 +274,7 @@ export function runCli(argv, io = {}) {
     }
     return 0;
   } catch (err) {
+    if (parsed.subcommand === 'runners') return runnerError(err, parsed.json, stdout, stderr);
     stderr.write(`Error: ${err.message}\n`);
     return 1;
   }
