@@ -1,20 +1,21 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const TMP_BASE = path.join(REPO_ROOT, '.tmp-test');
 
 /**
- * Create a temporary fixture repository inside D:\Codex\Projects\repodoctor\.tmp-test,
- * populate files from a relative-path map, run `fn(dir)`, and clean up afterwards.
+ * Each fixture owns one unique directory. Parallel workers share the parent,
+ * so cleanup must leave the parent and all sibling directories alone.
  *
  * @param {Record<string, string>} files
  * @param {(dir: string) => Promise<void> | void} fn
+ * @param {string} [baseDir] Optional fixture parent outside the checkout.
  */
-export async function withTempFixture(files, fn) {
-  fs.mkdirSync(TMP_BASE, { recursive: true });
-  const dir = fs.mkdtempSync(path.join(TMP_BASE, 'case-'));
+export async function withTempFixture(files, fn, baseDir = os.tmpdir()) {
+  fs.mkdirSync(baseDir, { recursive: true });
+  const dir = fs.mkdtempSync(path.join(baseDir, 'repodoctor-case-'));
 
   try {
     for (const [relPath, content] of Object.entries(files)) {
@@ -25,12 +26,5 @@ export async function withTempFixture(files, fn) {
     return await fn(dir);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
-    try {
-      if (fs.existsSync(TMP_BASE) && fs.readdirSync(TMP_BASE).length === 0) {
-        fs.rmdirSync(TMP_BASE);
-      }
-    } catch {
-      // Ignore concurrent cleanup races between parallel test files
-    }
   }
 }

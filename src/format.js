@@ -55,7 +55,9 @@ export function formatInspectReport(report) {
 
   lines.push('');
   lines.push('Environment (.env.example vs .env):');
-  if (!report.env.exampleExists) {
+  if (report.env.status === 'unavailable') {
+    lines.push(`  WARNING: Key comparison unavailable. Skipped: ${report.env.skippedFiles.join(', ')}.`);
+  } else if (!report.env.exampleExists) {
     lines.push(
       report.env.envExists
         ? '  No .env.example present (.env exists).'

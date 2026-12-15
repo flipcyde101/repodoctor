@@ -5,10 +5,10 @@ Zero-dependency Node 24 CLI and library that inspects repositories for stacks, p
 ## Features
 
 - **Manifest & Stack Discovery**: Inspects `package.json`, `pnpm-workspace.yaml`, `pnpm-lock.yaml`, `bun.lock`/`bun.lockb`, `yarn.lock`, `package-lock.json`, `pyproject.toml`, `requirements.txt`, `uv.lock`, `Cargo.toml`, `go.mod`, `CMakeLists.txt`, `Makefile`, `.nvmrc`, `.node-version`, `.python-version`, `.env.example`, and `.github/workflows/*.yml`.
-- **Canonical Commands**: Extracts ready-to-run `install`, `build`, `typecheck`, `lint`, and `test` commands (using `npm.cmd` on Windows when npm is detected so PowerShell execution policies never block `npm.ps1`).
-- **Windows / PowerShell Hazard Detection**: Flags `rm -rf`, `cp -r`, `mkdir -p`, inline POSIX environment prefixes (`NODE_ENV=production cmd` without `cross-env`), `chmod +x`, `ln -s`, `/tmp/` paths, and `/dev/null` redirections with concrete Windows-safe replacements.
-- **Secret-Safe `.env` Diffing**: Compares `.env.example` against `.env` and lists missing variable names without ever reading or printing secret values.
-- **Local Machine `env-check`**: Audits `node`, `npm.cmd`, `pnpm`, `bun`, `python`, `uv`, `cargo`, `go`, `git`, `gh`, and `ffmpeg`, checks `git config core.autocrlf`, and verifies `D:\Codex\Projects` free disk space and shared `.cache` readiness.
+- **Canonical Commands**: Suggests `install`, `build`, `typecheck`, `lint`, and `test` commands when supported by manifests or recognizable single commands in CI. Uses `npm.cmd` on Windows. Review suggestions before running them; inspection does not run repository commands.
+- **Windows / PowerShell Hazard Detection**: Flags `rm -rf`, `cp -r`, `mkdir -p`, inline POSIX environment assignments, `chmod +x`, `ln -s`, `/tmp/` paths, and `/dev/null` redirections. Diagnostics use placeholders instead of shell assignment values or raw command operands.
+- **Key-only `.env` Diffing**: Compares `.env.example` and `.env` without emitting values. Each input is limited to 1 MiB. Linked, non-regular, oversized, changing, or unreadable inputs are skipped and the comparison is reported as unavailable.
+- **Local Machine `env-check`**: Audits `node`, `npm.cmd`, `pnpm`, `bun`, `python`, `uv`, `cargo`, `go`, `git`, `gh`, and `ffmpeg`, checks `git config core.autocrlf`, and reports whether workspace storage and `.cache` are ready. On Windows, it launches explicit local paths resolved from `PATH` or `System32`, excludes the working directory and enclosing Git checkouts, and runs probes from `System32`. This trusts the remaining machine paths and installed shims; it does not verify their publishers.
 
 ## Usage
 

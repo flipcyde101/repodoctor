@@ -29,8 +29,7 @@ const ROOT_MANIFEST_CANDIDATES = [
   'Makefile',
   '.nvmrc',
   '.node-version',
-  '.python-version',
-  '.env.example'
+  '.python-version'
 ];
 
 function readTextIfFile(filePath) {
@@ -55,11 +54,19 @@ function readFirstVersionLine(text) {
   return null;
 }
 
-function normalizeNpmCommand(cmd, isWindows, nodePm) {
-  if (!isWindows || nodePm !== 'npm.cmd') return cmd;
-  return cmd
-    .replace(/^npm(?=\s|$)/, 'npm.cmd')
-    .replace(/^npx(?=\s|$)/, 'npx.cmd');
+function tomlTable(doc, name) {
+  const entry = doc?.sections[name];
+  return Array.isArray(entry) ? undefined : entry;
+}
+
+function stringValue(value) {
+  return typeof value === 'string' && value.trim() ? value : null;
+}
+
+function simpleWorkflowCommand(command) {
+  // Report only single commands with literal, unquoted arguments. Do not copy
+  // shell expressions, assignment values, redirections, or interpolations.
+  return /^[a-z][a-z0-9-]*(?:[ \t]+[a-z0-9_./@*+-]+)*$/i.test(command);
 }
 
 function formatNodeScriptRun(pm, scriptName) {
@@ -118,6 +125,12 @@ export function inspectRepo(targetDir = '.', options = {}) {
     }
   }
 
+  // Dotenv files have a stricter read policy than ordinary manifest discovery.
+  const env = checkEnvFiles(repoDir);
+  if (env.exampleExists && !env.skippedFiles?.includes('.env.example')) {
+    manifests.push('.env.example');
+  }
+
   // Discover .github/workflows/*.yml and *.yaml
   const workflows = [];
   const workflowsDir = path.join(repoDir, '.github', 'workflows');
@@ -143,13 +156,16 @@ export function inspectRepo(targetDir = '.', options = {}) {
 
   // Parse root manifests
   let packageJson = null;
-  let packageJsonParseError = null;
+  let packageJsonInvalid = false;
   if (presentSet.has('package.json')) {
     const rawPkg = readTextIfFile(path.join(repoDir, 'package.json'));
     try {
-      packageJson = JSON.parse(rawPkg);
-    } catch (err) {
-      packageJsonParseError = err.message;
+      const parsed = JSON.parse(rawPkg);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error();
+      packageJson = parsed;
+    } catch {
+      // JSON.parse errors can contain a copy of the malformed input.
+      packageJsonInvalid = true;
     }
   }
 
@@ -169,9 +185,10 @@ export function inspectRepo(targetDir = '.', options = {}) {
     ? parseGoMod(readTextIfFile(path.join(repoDir, 'go.mod')) || '')
     : null;
 
-  const cmakeInfo = presentSet.has('CMakeLists.txt')
-    ? parseCMakeLists(readTextIfFile(path.join(repoDir, 'CMakeLists.txt')) || '')
-    : null;
+  const cmakeSource = presentSet.has('CMakeLists.txt')
+    ? readTextIfFile(path.join(repoDir, 'CMakeLists.txt')) || ''
+    : '';
+  const cmakeInfo = parseCMakeLists(cmakeSource);
 
   const makefileTargets = presentSet.has('Makefile')
     ? parseMakefile(readTextIfFile(path.join(repoDir, 'Makefile')) || '')
@@ -197,7 +214,7 @@ export function inspectRepo(targetDir = '.', options = {}) {
   const allWorkflowActions = workflows.flatMap((w) => w.actions);
   const allWorkflowCommands = workflows.flatMap((w) =>
     w.runBlocks.flatMap((b) => b.commands.map((c) => c.command.trim()))
-  );
+  ).filter(simpleWorkflowCommand);
 
   const firstWorkflowVersion = (key) => {
     for (const wf of workflows) {
@@ -253,10 +270,8 @@ export function inspectRepo(targetDir = '.', options = {}) {
     const rawPmField = typeof packageJson?.packageManager === 'string' ? packageJson.packageManager.trim() : '';
     if (rawPmField) {
       packageManagerSpec = rawPmField;
-      if (rawPmField.startsWith('pnpm')) nodePm = 'pnpm';
-      else if (rawPmField.startsWith('bun')) nodePm = 'bun';
-      else if (rawPmField.startsWith('yarn')) nodePm = 'yarn';
-      else if (rawPmField.startsWith('npm')) nodePm = isWindows ? 'npm.cmd' : 'npm';
+      const name = rawPmField.match(/^(pnpm|bun|yarn|npm)(?:@|$)/)?.[1];
+      if (name) nodePm = name === 'npm' && isWindows ? 'npm.cmd' : name;
     }
 
     if (!nodePm) {
@@ -282,7 +297,7 @@ export function inspectRepo(targetDir = '.', options = {}) {
 
   let pyPm = null;
   if (hasPython) {
-    const hasUvTool = Boolean(pyproject?.sections?.['tool.uv']);
+    const hasUvTool = Boolean(tomlTable(pyproject, 'tool.uv'));
     const hasUvWorkflow =
       allWorkflowActions.some((a) => a.startsWith('astral-sh/setup-uv')) ||
       allWorkflowCommands.some((cmd) => /\buv\s+(?:sync|run|pip|lock|build)\b/.test(cmd));
@@ -321,20 +336,20 @@ export function inspectRepo(targetDir = '.', options = {}) {
   if (hasPython) {
     const pyVer =
       pythonVersionFile ||
-      pyproject?.sections?.project?.['requires-python'] ||
-      pyproject?.sections?.['tool.poetry.dependencies']?.python ||
+      stringValue(tomlTable(pyproject, 'project')?.['requires-python']) ||
+      stringValue(tomlTable(pyproject, 'tool.poetry.dependencies')?.python) ||
       firstWorkflowVersion('python');
     if (pyVer) runtimes.python = String(pyVer);
   }
 
   if (hasRust) {
-    const pkgSection = cargoToml?.sections?.package || {};
-    const wsPkgSection = cargoToml?.sections?.['workspace.package'] || {};
+    const pkgSection = tomlTable(cargoToml, 'package') ?? {};
+    const wsPkgSection = tomlTable(cargoToml, 'workspace.package') ?? {};
     let rustVer = null;
     if (typeof pkgSection['rust-version'] === 'string') {
       rustVer = pkgSection['rust-version'];
-    } else if (wsPkgSection['rust-version']) {
-      rustVer = String(wsPkgSection['rust-version']);
+    } else if (typeof wsPkgSection['rust-version'] === 'string') {
+      rustVer = wsPkgSection['rust-version'];
     } else if (firstWorkflowVersion('rust')) {
       rustVer = firstWorkflowVersion('rust');
     }
@@ -379,7 +394,9 @@ export function inspectRepo(targetDir = '.', options = {}) {
         ? packageJson.scripts
         : {};
 
-    commands.install = `${nodePm} install`;
+    if (packageJson || (nodePm === 'pnpm' && presentSet.has('pnpm-workspace.yaml'))) {
+      commands.install = `${nodePm} install`;
+    }
 
     for (const key of ['build', 'compile', 'bundle']) {
       if (typeof scripts[key] === 'string' && scripts[key].trim()) {
@@ -399,11 +416,13 @@ export function inspectRepo(targetDir = '.', options = {}) {
         commands.typecheck = formatNodeScriptRun(nodePm, 'check');
       }
     }
-    if (!commands.typecheck && hasTsconfig) {
+    const hasTypeScript = ['dependencies', 'devDependencies', 'optionalDependencies']
+      .some((field) => typeof packageJson?.[field]?.typescript === 'string');
+    if (!commands.typecheck && hasTsconfig && hasTypeScript) {
       if (nodePm === 'pnpm') commands.typecheck = 'pnpm exec tsc --noEmit';
-      else if (nodePm === 'bun') commands.typecheck = 'bunx tsc --noEmit';
+      else if (nodePm === 'bun') commands.typecheck = 'bunx --no-install tsc --noEmit';
       else if (nodePm === 'yarn') commands.typecheck = 'yarn tsc --noEmit';
-      else commands.typecheck = `${isWindows ? 'npx.cmd' : 'npx'} tsc --noEmit`;
+      else commands.typecheck = `${isWindows ? 'npx.cmd' : 'npx'} --no-install tsc --noEmit`;
     }
 
     for (const key of ['lint', 'lint:check', 'eslint', 'biome']) {
@@ -424,15 +443,19 @@ export function inspectRepo(targetDir = '.', options = {}) {
         break;
       }
     }
+    if (!commands.test) {
+      commands.test = allWorkflowCommands.find((cmd) => /^node\s+--test(?:\s|$)/.test(cmd)) ?? null;
+    }
   }
 
   if (hasPython && pyPm) {
     const pyDeps = new Set(requirementsPackages);
     if (pyproject) {
-      for (const dep of extractPep508Names(pyproject.sections?.project?.dependencies)) {
+      for (const dep of extractPep508Names(tomlTable(pyproject, 'project')?.dependencies)) {
         pyDeps.add(dep);
       }
       for (const [secName, secObj] of Object.entries(pyproject.sections || {})) {
+        if (Array.isArray(secObj)) continue;
         if (
           secName === 'project.optional-dependencies' ||
           secName === 'dependency-groups' ||
@@ -451,7 +474,7 @@ export function inspectRepo(targetDir = '.', options = {}) {
     }
 
     const wfInstall = allWorkflowCommands.find((c) =>
-      /^(?:uv\s+sync\b.*|uv\s+pip\s+install\b.*|(?:python3?|pip3?)\s+(?:-m\s+pip\s+)?install\b.*)$/.test(c)
+      /^(?:uv\s+sync\b.*|(?:uv\s+pip|python3?\s+-m\s+pip|pip3?)\s+install\b.*)$/.test(c)
     );
     const wfBuild = allWorkflowCommands.find((c) =>
       /^(?:uv\s+build\b.*|python3?\s+-m\s+build\b.*)$/.test(c)
@@ -466,24 +489,23 @@ export function inspectRepo(targetDir = '.', options = {}) {
       /^(?:(?:uv\s+run\s+|python3?\s+-m\s+)?pytest\b.*|(?:uv\s+run\s+)?python3?\s+-m\s+unittest\b.*)$/.test(c)
     );
 
+    const pythonProject = ['project', 'build-system', 'tool.poetry'].some((name) => tomlTable(pyproject, name));
     if (!commands.install) {
-      if (pyPm === 'uv') {
-        commands.install = presentSet.has('pyproject.toml')
-          ? 'uv sync'
-          : 'uv pip install -r requirements.txt';
+      if (pyPm === 'uv' && (pythonProject || tomlTable(pyproject, 'dependency-groups') || tomlTable(pyproject, 'tool.uv'))) {
+        commands.install = 'uv sync';
       } else if (wfInstall) {
         commands.install = wfInstall;
-      } else {
-        commands.install = presentSet.has('requirements.txt')
-          ? 'python -m pip install -r requirements.txt'
-          : 'python -m pip install -e .';
+      } else if (presentSet.has('requirements.txt')) {
+        commands.install = pyPm === 'uv' ? 'uv pip install -r requirements.txt' : 'python -m pip install -r requirements.txt';
+      } else if (pythonProject) {
+        commands.install = 'python -m pip install -e .';
       }
     }
 
     if (!commands.build) {
       if (wfBuild) {
         commands.build = ensureUvPrefix(wfBuild, pyPm);
-      } else if (pyproject?.sections?.['build-system'] && pyPm === 'uv') {
+      } else if (tomlTable(pyproject, 'build-system') && pyPm === 'uv') {
         commands.build = 'uv build';
       }
     }
@@ -491,9 +513,9 @@ export function inspectRepo(targetDir = '.', options = {}) {
     if (!commands.typecheck) {
       if (wfTypecheck) {
         commands.typecheck = ensureUvPrefix(wfTypecheck, pyPm);
-      } else if (pyDeps.has('mypy') || pyproject?.sections?.['tool.mypy']) {
+      } else if (pyDeps.has('mypy') || tomlTable(pyproject, 'tool.mypy')) {
         commands.typecheck = pyPm === 'uv' ? 'uv run mypy .' : 'python -m mypy .';
-      } else if (pyDeps.has('pyright') || pyproject?.sections?.['tool.pyright']) {
+      } else if (pyDeps.has('pyright') || tomlTable(pyproject, 'tool.pyright')) {
         commands.typecheck = pyPm === 'uv' ? 'uv run pyright' : 'pyright';
       }
     }
@@ -501,7 +523,7 @@ export function inspectRepo(targetDir = '.', options = {}) {
     if (!commands.lint) {
       if (wfLint) {
         commands.lint = ensureUvPrefix(wfLint, pyPm);
-      } else if (pyDeps.has('ruff') || pyproject?.sections?.['tool.ruff']) {
+      } else if (pyDeps.has('ruff') || tomlTable(pyproject, 'tool.ruff')) {
         commands.lint = pyPm === 'uv' ? 'uv run ruff check .' : 'python -m ruff check .';
       } else if (pyDeps.has('flake8')) {
         commands.lint = pyPm === 'uv' ? 'uv run flake8' : 'python -m flake8';
@@ -513,8 +535,7 @@ export function inspectRepo(targetDir = '.', options = {}) {
         commands.test = ensureUvPrefix(wfTest, pyPm);
       } else if (
         pyDeps.has('pytest') ||
-        pyproject?.sections?.['tool.pytest.ini_options'] ||
-        fs.existsSync(path.join(repoDir, 'tests'))
+        tomlTable(pyproject, 'tool.pytest.ini_options')
       ) {
         commands.test = pyPm === 'uv' ? 'uv run pytest' : 'python -m pytest';
       }
@@ -530,7 +551,9 @@ export function inspectRepo(targetDir = '.', options = {}) {
     if (!commands.install) commands.install = 'cargo fetch';
     if (!commands.build) commands.build = wfBuild || 'cargo build';
     if (!commands.typecheck) commands.typecheck = wfCheck || 'cargo check';
-    if (!commands.lint) commands.lint = wfClippy || 'cargo clippy';
+    if (!commands.lint && (wfClippy || tomlTable(cargoToml, 'lints.clippy'))) {
+      commands.lint = wfClippy || 'cargo clippy';
+    }
     if (!commands.test) commands.test = wfTest || 'cargo test';
   }
 
@@ -547,28 +570,12 @@ export function inspectRepo(targetDir = '.', options = {}) {
   }
 
   if (hasCMake) {
+    const wfTest = allWorkflowCommands.find((cmd) => /^ctest(?:\s|$)/.test(cmd));
+    const hasCTest = /^\s*(?:(?:enable_testing|add_test)\s*\(|include\s*\(\s*CTest\b)/im.test(cmakeSource);
     if (!commands.install) commands.install = 'cmake -B build';
     if (!commands.build) commands.build = 'cmake --build build';
-    if (!commands.test) commands.test = 'ctest --test-dir build --output-on-failure';
-  }
-
-  // Final workflow command fallback for any remaining empty canonical command slot
-  for (const rawCmd of allWorkflowCommands) {
-    const cmd = normalizeNpmCommand(rawCmd, isWindows, nodePm);
-    if (!commands.install && /\b(?:npm(?:\.cmd)?\s+(?:ci|install)|pnpm\s+install|bun\s+install|yarn\s+install)\b/.test(cmd)) {
-      commands.install = cmd;
-    }
-    if (!commands.build && /\b(?:build|compile)\b/.test(cmd) && !/^cmake\s+-B\b/.test(cmd)) {
-      commands.build = cmd;
-    }
-    if (!commands.typecheck && /\b(?:typecheck|type-check|tsc\b|mypy\b|pyright\b)\b/.test(cmd)) {
-      commands.typecheck = cmd;
-    }
-    if (!commands.lint && /\b(?:lint|eslint|biome|ruff\s+check|clippy|golangci-lint)\b/.test(cmd)) {
-      commands.lint = cmd;
-    }
-    if (!commands.test && /^(?:node\s+--test\b|(?:npm(?:\.cmd)?|pnpm|bun|yarn)\s+(?:run\s+)?test\b|pytest\b|cargo\s+test\b|go\s+test\b)/.test(cmd)) {
-      commands.test = cmd;
+    if (!commands.test && (wfTest || hasCTest)) {
+      commands.test = wfTest || 'ctest --test-dir build --output-on-failure';
     }
   }
 
@@ -579,13 +586,10 @@ export function inspectRepo(targetDir = '.', options = {}) {
     workflows
   });
 
-  // Check .env.example vs .env (names only, zero secret values)
-  const env = checkEnvFiles(repoDir);
-
   const repoName =
-    packageJson?.name ||
-    pyproject?.sections?.project?.name ||
-    cargoToml?.sections?.package?.name ||
+    stringValue(packageJson?.name) ||
+    stringValue(tomlTable(pyproject, 'project')?.name) ||
+    stringValue(tomlTable(cargoToml, 'package')?.name) ||
     (goMod?.moduleName ? goMod.moduleName.split('/').pop() : null) ||
     cmakeInfo?.projectName ||
     path.basename(repoDir);
@@ -603,6 +607,6 @@ export function inspectRepo(targetDir = '.', options = {}) {
     commands,
     windowsHazards,
     env,
-    ...(packageJsonParseError ? { warnings: [`Invalid package.json: ${packageJsonParseError}`] } : {})
+    ...(packageJsonInvalid ? { warnings: ['Invalid package.json: expected a valid JSON object.'] } : {})
   };
 }

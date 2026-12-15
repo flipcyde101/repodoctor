@@ -3,32 +3,88 @@ import path from 'node:path';
 
 /**
  * Extract environment variable names from .env or .env.example text.
- * Never retains or returns values after '=' so secret values cannot leak.
+ * Values are only scanned to recognize quoted multiline fields, never returned.
  *
  * @param {string} content
  * @returns {string[]}
  */
 export function parseEnvKeys(content) {
-  const keys = [];
   const seen = new Set();
-  const lines = String(content).split(/\r?\n/);
+  let quote = null;
 
-  for (const rawLine of lines) {
-    const trimmed = rawLine.trim();
-    if (!trimmed || trimmed.startsWith('#')) {
-      continue;
+  for (const line of String(content).split(/\r\n|\n|\r/)) {
+    let offset = 0;
+    if (!quote) {
+      const match = line.match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*/);
+      if (!match) continue;
+      seen.add(match[1]);
+      offset = match[0].length;
+      const first = line[offset];
+      if (first !== '"' && first !== "'" && first !== '`') continue;
+      quote = first;
+      offset += 1;
     }
-    const match = trimmed.match(/^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/);
-    if (match) {
-      const key = match[1];
-      if (!seen.has(key)) {
-        seen.add(key);
-        keys.push(key);
+
+    for (; offset < line.length; offset += 1) {
+      if (quote === '"' && line[offset] === '\\') {
+        offset += 1;
+      } else if (line[offset] === quote) {
+        quote = null;
+        break;
       }
     }
   }
 
-  return keys;
+  return [...seen];
+}
+
+const MAX_ENV_BYTES = 1024 * 1024;
+const ENV_STAT_OPTIONS = { bigint: true };
+
+function isSafeEnvFile(stats) {
+  return stats.isFile() && stats.nlink === 1n && stats.size <= BigInt(MAX_ENV_BYTES);
+}
+
+function matchesEnvSnapshot(before, after) {
+  return isSafeEnvFile(after) && before.dev === after.dev && before.ino === after.ino &&
+    before.size === after.size && before.mtimeNs === after.mtimeNs && before.ctimeNs === after.ctimeNs;
+}
+
+function inspectEnvFile(filePath, readKeys) {
+  let fd;
+  let before;
+  try {
+    before = fs.lstatSync(filePath, ENV_STAT_OPTIONS);
+    if (!isSafeEnvFile(before)) return { state: 'skipped' };
+    if (!readKeys) return { state: 'ok', keys: [] };
+
+    // O_NOFOLLOW is not available on every platform. Recheck the path and opened
+    // file identity before reading, and discard results if either changes.
+    const { O_RDONLY, O_NOFOLLOW = 0, O_NONBLOCK = 0 } = fs.constants;
+    fd = fs.openSync(filePath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (!matchesEnvSnapshot(before, fs.fstatSync(fd, ENV_STAT_OPTIONS)) ||
+        !matchesEnvSnapshot(before, fs.lstatSync(filePath, ENV_STAT_OPTIONS))) {
+      return { state: 'skipped' };
+    }
+
+    const expected = Number(before.size);
+    const buffer = Buffer.alloc(expected + 1);
+    let length = 0;
+    while (length < buffer.length) {
+      const count = fs.readSync(fd, buffer, length, buffer.length - length, null);
+      if (count === 0) break;
+      length += count;
+    }
+    if (length !== expected || !matchesEnvSnapshot(before, fs.fstatSync(fd, ENV_STAT_OPTIONS)) ||
+        !matchesEnvSnapshot(before, fs.lstatSync(filePath, ENV_STAT_OPTIONS))) {
+      return { state: 'skipped' };
+    }
+    return { state: 'ok', keys: parseEnvKeys(buffer.toString('utf8', 0, length)) };
+  } catch (err) {
+    return { state: !before && err.code === 'ENOENT' ? 'missing' : 'skipped' };
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
 }
 
 /**
@@ -37,11 +93,18 @@ export function parseEnvKeys(content) {
  * @param {string} repoDir
  */
 export function checkEnvFiles(repoDir) {
-  const examplePath = path.join(repoDir, '.env.example');
-  const envPath = path.join(repoDir, '.env');
+  const example = inspectEnvFile(path.join(repoDir, '.env.example'), true);
+  const exampleKeys = example.keys ?? [];
+  const actual = inspectEnvFile(path.join(repoDir, '.env'), exampleKeys.length > 0);
+  const exampleExists = example.state !== 'missing';
+  const envExists = actual.state !== 'missing';
+  const skippedFiles = [];
+  if (example.state === 'skipped') skippedFiles.push('.env.example');
+  if (actual.state === 'skipped') skippedFiles.push('.env');
 
-  const exampleExists = fs.existsSync(examplePath) && fs.statSync(examplePath).isFile();
-  const envExists = fs.existsSync(envPath) && fs.statSync(envPath).isFile();
+  if (skippedFiles.length > 0) {
+    return { exampleExists, envExists, exampleKeys, missingKeys: [], status: 'unavailable', skippedFiles };
+  }
 
   if (!exampleExists) {
     return {
@@ -53,11 +116,7 @@ export function checkEnvFiles(repoDir) {
     };
   }
 
-  const exampleKeys = parseEnvKeys(fs.readFileSync(examplePath, 'utf8'));
-  const definedSet = envExists
-    ? new Set(parseEnvKeys(fs.readFileSync(envPath, 'utf8')))
-    : new Set();
-
+  const definedSet = new Set(actual.keys);
   const missingKeys = exampleKeys.filter((key) => !definedSet.has(key));
   let status = 'ok';
   if (!envExists && exampleKeys.length > 0) {
@@ -159,7 +218,7 @@ function parseTomlValue(raw) {
   }
 
   if (val.startsWith('{') && val.endsWith('}')) {
-    const obj = {};
+    const obj = Object.create(null);
     const inner = val.slice(1, -1).trim();
     if (!inner) return obj;
     const parts = inner.split(',');
@@ -182,11 +241,11 @@ function parseTomlValue(raw) {
  * Sections are keyed by full dotted path in `sections` (e.g. `sections['project']`, `sections['tool.uv']`).
  *
  * @param {string} content
- * @returns {{ root: Record<string, any>, sections: Record<string, Record<string, any>> }}
+ * @returns {{ root: Record<string, any>, sections: Record<string, Record<string, any> | Record<string, any>[]> }}
  */
 export function parseMinimalToml(content) {
-  const root = {};
-  const sections = {};
+  const root = Object.create(null);
+  const sections = Object.create(null);
   let currentTarget = root;
 
   const lines = String(content).split(/\r?\n/);
@@ -206,7 +265,7 @@ export function parseMinimalToml(content) {
       if (!Array.isArray(sections[sectionName])) {
         sections[sectionName] = [];
       }
-      const entry = {};
+      const entry = Object.create(null);
       sections[sectionName].push(entry);
       currentTarget = entry;
       continue;
@@ -217,7 +276,7 @@ export function parseMinimalToml(content) {
     if (tableHeader) {
       const sectionName = tableHeader[1].trim();
       if (!sections[sectionName] || Array.isArray(sections[sectionName])) {
-        sections[sectionName] = {};
+        sections[sectionName] = Object.create(null);
       }
       currentTarget = sections[sectionName];
       continue;

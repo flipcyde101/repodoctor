@@ -19,66 +19,159 @@ export const TOOL_SPECS = [
 ];
 
 const SHARED_CACHE_CANDIDATES = ['.npm-cache', '.pnpm-store', '.bun-cache', '.corepack'];
+const WINDOWS_EXTENSIONS = ['.exe', '.cmd', '.bat'];
+const win = path.win32;
+
+function localWindowsPath(value) {
+  if (typeof value !== 'string' || !/^[a-z]:[\\/]/i.test(value) || /[\x00-\x1f;"]/.test(value) || value.includes(':', 2)) {
+    return null;
+  }
+  return win.normalize(value);
+}
+
+function withinWindowsPath(root, candidate) {
+  const relative = win.relative(root, candidate);
+  return !win.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..\\');
+}
+
+function windowsCheckoutRoots(cwd) {
+  // Skip CWD and its descendants even in source archives without .git. At a
+  // bare drive root, only the root itself is excluded unless it is a checkout.
+  const roots = new Set(cwd === win.parse(cwd).root ? [] : [cwd]);
+  for (let dir = cwd; ; dir = win.dirname(dir)) {
+    if (fs.lstatSync(win.join(dir, '.git'), { throwIfNoEntry: false })) roots.add(dir);
+    if (dir === win.dirname(dir)) return roots;
+  }
+}
+
+function unavailable(command) {
+  return { status: 1, stdout: '', stderr: '', command };
+}
+
+function runProbe(spawn, file, args, options = {}) {
+  const result = spawn(file, args, {
+    encoding: 'utf8', timeout: 5000, windowsHide: true, shell: false, ...options
+  });
+  return {
+    status: result.status ?? 1,
+    stdout: result.stdout || '',
+    stderr: result.stderr || '',
+    ...(result.error ? { error: result.error } : {})
+  };
+}
+
+function createWindowsRunner({ cwd = process.cwd(), env = process.env, spawn = spawnSync } = {}) {
+  const envByName = new Map(Object.entries(env).map(([key, value]) => [key.toUpperCase(), value]));
+  const cwdPath = localWindowsPath(cwd);
+  const systemRoot = localWindowsPath(envByName.get('SYSTEMROOT'));
+  if (!cwdPath || !systemRoot) return unavailable;
+
+  let realCwd;
+  let checkoutRoots;
+  try {
+    realCwd = localWindowsPath(fs.realpathSync.native(cwdPath));
+    if (!realCwd) return unavailable;
+    checkoutRoots = [...windowsCheckoutRoots(cwdPath), ...windowsCheckoutRoots(realCwd)];
+  } catch {
+    return unavailable;
+  }
+
+  const blocked = (candidate) => win.relative(cwdPath, candidate) === '' ||
+    win.relative(realCwd, candidate) === '' || checkoutRoots.some((root) => withinWindowsPath(root, candidate));
+
+  const resolve = (candidate, directory = false) => {
+    const absolute = localWindowsPath(candidate);
+    if (!absolute || blocked(absolute)) return null;
+    try {
+      const resolved = localWindowsPath(fs.realpathSync.native(absolute));
+      if (!resolved || blocked(resolved)) return null;
+      const stats = fs.statSync(resolved);
+      return (directory ? stats.isDirectory() : stats.isFile()) ? resolved : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const system32 = resolve(win.join(systemRoot, 'System32'), true);
+  if (!system32) return unavailable;
+  const cmdPath = resolve(win.join(system32, 'cmd.exe'));
+  const shellPath = cmdPath && win.relative(system32, cmdPath).toLowerCase() === 'cmd.exe' ? cmdPath : null;
+
+  const dirs = [];
+  for (const entry of String(envByName.get('PATH') ?? '').split(';')) {
+    const dir = resolve(entry.trim().replace(/^"(.*)"$/, '$1'), true);
+    if (dir && !dirs.includes(dir)) dirs.push(dir);
+  }
+  if (!dirs.includes(system32)) dirs.push(system32);
+
+  // Use only normal install/profile locations and the vetted search path. Do
+  // not forward runtime hooks, Git repository overrides, or arbitrary ComSpec.
+  const childEnv = {};
+  for (const key of ['USERPROFILE', 'HOME', 'HOMEDRIVE', 'HOMEPATH', 'APPDATA', 'LOCALAPPDATA', 'PROGRAMDATA', 'TEMP', 'TMP']) {
+    if (envByName.has(key)) childEnv[key] = envByName.get(key);
+  }
+  Object.assign(childEnv, {
+    SystemRoot: win.dirname(system32),
+    windir: win.dirname(system32),
+    PATH: dirs.join(';'),
+    PATHEXT: '.EXE;.CMD;.BAT',
+    NoDefaultCurrentDirectoryInExePath: '1',
+    COREPACK_ENABLE_NETWORK: '0',
+    GOTOOLCHAIN: 'local',
+    RUSTUP_AUTO_INSTALL: '0'
+  });
+  if (shellPath) childEnv.ComSpec = shellPath;
+
+  const lookup = (command) => {
+    if (!/^[a-z0-9_-]+(?:\.(?:exe|cmd|bat))?$/i.test(command)) return null;
+    const explicitExt = win.extname(command).toLowerCase();
+    for (const dir of dirs) {
+      for (const ext of explicitExt ? [explicitExt] : WINDOWS_EXTENSIONS) {
+        const file = resolve(win.join(dir, explicitExt ? command : `${command}${ext}`));
+        if (!file || win.extname(file).toLowerCase() !== ext) continue;
+        if (ext !== '.exe' && (!shellPath || /[%!&|<>^]/.test(file))) continue;
+        return file;
+      }
+    }
+    return null;
+  };
+
+  const resolved = new Map();
+  const options = { cwd: system32, env: childEnv };
+  return (command, args) => {
+    if (!resolved.has(command)) resolved.set(command, lookup(command));
+    const file = resolved.get(command);
+    if (!file) return unavailable(command);
+
+    if (win.extname(file).toLowerCase() === '.exe') {
+      return { ...runProbe(spawn, file, args, options), command: file };
+    }
+
+    // cmd /s strips the outer quote pair; keep the absolute batch path quoted
+    // inside it. Only literal probe tokens are supported for batch arguments.
+    if (!args.every((arg) => /^[a-z0-9_.-]+$/i.test(arg))) return unavailable(command);
+    const commandLine = `""${file}"${args.length ? ` ${args.join(' ')}` : ''}"`;
+    return {
+      ...runProbe(spawn, shellPath, ['/d', '/s', '/v:off', '/c', commandLine], {
+        ...options, windowsVerbatimArguments: true
+      }),
+      command: file
+    };
+  };
+}
 
 /**
  * Default synchronous command runner.
- * Handles Windows .cmd/.bat shims cleanly under Node 22/24 where direct spawnSync without cmd.exe returns EINVAL.
+ * On Windows, resolves a bare tool name outside the current checkout before launching it.
  *
  * @param {string} command
  * @param {string[]} args
  * @returns {{ status: number | null, stdout: string, stderr: string, error?: Error }}
  */
 export function defaultCommandRunner(command, args = []) {
-  const isWin = process.platform === 'win32';
-  const isCmdShim = isWin && /\.(?:cmd|bat)$/i.test(command);
-
-  if (!isCmdShim) {
-    const direct = spawnSync(command, args, {
-      encoding: 'utf8',
-      timeout: 5000,
-      windowsHide: true
-    });
-
-    if (!direct.error) {
-      return {
-        status: direct.status,
-        stdout: direct.stdout || '',
-        stderr: direct.stderr || ''
-      };
-    }
-
-    // On Windows, tools like pnpm may be .cmd shims on PATH without explicit .cmd suffix
-    if (!isWin || (direct.error.code !== 'EINVAL' && direct.error.code !== 'ENOENT')) {
-      return {
-        status: direct.status ?? 1,
-        stdout: direct.stdout || '',
-        stderr: direct.stderr || '',
-        error: direct.error
-      };
-    }
-  }
-
-  if (isWin) {
-    // Safe fixed-token execution via cmd.exe for .cmd shims on Windows
-    const safeCmdLine = [command, ...args].join(' ');
-    const viaCmd = spawnSync('cmd.exe', ['/d', '/s', '/c', safeCmdLine], {
-      encoding: 'utf8',
-      timeout: 5000,
-      windowsHide: true
-    });
-    return {
-      status: viaCmd.status ?? 1,
-      stdout: viaCmd.stdout || '',
-      stderr: viaCmd.stderr || '',
-      ...(viaCmd.error ? { error: viaCmd.error } : {})
-    };
-  }
-
-  return {
-    status: 1,
-    stdout: '',
-    stderr: `Command not found: ${command}`
-  };
+  return process.platform === 'win32'
+    ? createWindowsRunner()(command, args)
+    : runProbe(spawnSync, command, args);
 }
 
 /**
@@ -142,11 +235,15 @@ export function parseToolVersion(toolName, output) {
  *   platform?: string,
  *   minFreeGb?: number,
  *   fs?: typeof fs,
+ *   cwd?: string,
+ *   env?: NodeJS.ProcessEnv,
+ *   spawn?: typeof spawnSync,
  *   statfs?: (targetPath: string) => { bsize?: number, frsize?: number, blocks?: number, bfree?: number, bavail?: number }
  * }} [options={}]
  */
 export function envCheck(options = {}) {
-  const runner = options.runner ?? defaultCommandRunner;
+  const isWindowsHost = process.platform === 'win32';
+  const runner = options.runner ?? (isWindowsHost ? createWindowsRunner(options) : defaultCommandRunner);
   const platform = options.platform ?? process.platform;
   const workspaceRoot =
     options.workspaceRoot ?? process.env.REPODOCTOR_WORKSPACE ?? DEFAULT_WORKSPACE_ROOT;
@@ -157,18 +254,8 @@ export function envCheck(options = {}) {
   const tools = [];
 
   for (const spec of TOOL_SPECS) {
-    let probeCmd = spec.name;
-    let res = runner(probeCmd, spec.args);
-
-    if (
-      res.status !== 0 &&
-      spec.posixFallback &&
-      platform !== 'win32' &&
-      !options.runner
-    ) {
-      probeCmd = spec.posixFallback;
-      res = runner(probeCmd, spec.args);
-    }
+    const probeCmd = !isWindowsHost && !options.runner && spec.posixFallback ? spec.posixFallback : spec.name;
+    const res = runner(probeCmd, spec.args);
 
     const combined = `${res.stdout || ''}\n${res.stderr || ''}`.trim();
     const isWindowsStoreStub =
@@ -180,14 +267,14 @@ export function envCheck(options = {}) {
         name: spec.name,
         available: true,
         version,
-        command: probeCmd
+        command: res.command ?? probeCmd
       });
     } else {
       tools.push({
         name: spec.name,
         available: false,
         version: null,
-        command: probeCmd
+        command: res.command ?? probeCmd
       });
     }
   }
@@ -312,7 +399,7 @@ export function envCheck(options = {}) {
       missingTools,
       healthy:
         missingTools.length === 0 &&
-        (!workspaceExists || (diskStatus === 'ok' && cacheExists && cacheWritable))
+        diskStatus === 'ok' && cacheExists && cacheWritable
     },
     tools,
     gitConfig,

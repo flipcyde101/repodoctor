@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
-import { formatInspectReport, inspectRepo } from '../src/index.js';
+import { formatInspectReport, inspectRepo, parseMinimalToml } from '../src/index.js';
 import { withTempFixture } from './helpers.js';
 
 test('inspects Node/pnpm monorepo with POSIX script hazards and secret-safe .env diffing', async () => {
@@ -94,11 +96,146 @@ test('inspects Node/pnpm monorepo with POSIX script hazards and secret-safe .env
   );
 });
 
+test('TOML records store table names as their own entries', () => {
+  const { root, sections } = parseMinimalToml([
+    'name = "fixture"',
+    'details = { label = "example" }',
+    '[toString]',
+    '[project]',
+    'name = "fixture"',
+    '[[example]]',
+    'name = "first"'
+  ].join('\n'));
+  assert.ok(Object.hasOwn(sections, 'toString'));
+  for (const record of [root, root.details, sections, sections.toString, sections.project, sections.example[0]]) {
+    assert.equal(Object.getPrototypeOf(record), null);
+  }
+  assert.equal(sections.example[0].name, 'first');
+});
+
+test('dotenv ignores assignment-like text inside multiline values', async () => {
+  await withTempFixture({
+    '.env.example': '\uFEFFexport REQUIRED=""\r\nOPTIONAL=\r\n',
+    '.env': 'DESCRIPTION="fixture\r\nOPTIONAL=not-a-key\r\nend"\r\nREQUIRED=\r\n'
+  }, (dir) => {
+    const report = inspectRepo(dir);
+    assert.deepEqual(report.env.exampleKeys, ['REQUIRED', 'OPTIONAL']);
+    assert.deepEqual(report.env.missingKeys, ['OPTIONAL']);
+    assert.ok(!JSON.stringify(report).includes('not-a-key'));
+  });
+});
+
+test('dotenv skips oversized input rather than comparing partial keys', async () => {
+  await withTempFixture({
+    '.env.example': 'REQUIRED=\n',
+    '.env': `REQUIRED=${'x'.repeat(1024 * 1024)}\n`
+  }, (dir) => {
+    const report = inspectRepo(dir);
+    assert.equal(report.env.status, 'unavailable');
+    assert.deepEqual(report.env.skippedFiles, ['.env']);
+    assert.deepEqual(report.env.missingKeys, []);
+    assert.match(formatInspectReport(report), /comparison unavailable/i);
+
+    fs.truncateSync(path.join(dir, '.env.example'), 1024 * 1024 + 1);
+    fs.writeFileSync(path.join(dir, '.env'), 'REQUIRED=\n');
+    const skippedTemplate = inspectRepo(dir);
+    assert.deepEqual(skippedTemplate.env.skippedFiles, ['.env.example']);
+    assert.ok(!skippedTemplate.manifests.includes('.env.example'));
+  });
+});
+
+test('dotenv skips a hard-linked file without using its keys', async () => {
+  await withTempFixture({
+    '.env.example': 'REQUIRED=\n',
+    'fixture.txt': 'REQUIRED=example\n'
+  }, (dir) => {
+    fs.linkSync(path.join(dir, 'fixture.txt'), path.join(dir, '.env'));
+    const report = inspectRepo(dir);
+    assert.equal(report.env.status, 'unavailable');
+    assert.deepEqual(report.env.skippedFiles, ['.env']);
+    assert.deepEqual(report.env.missingKeys, []);
+  });
+});
+
+test('dotenv does not inspect a symbolic link as a template', async (t) => {
+  await withTempFixture({ 'fixture.txt': 'FIXTURE_KEY=example\n', '.env': '' }, (dir) => {
+    try {
+      fs.symlinkSync(path.join(dir, 'fixture.txt'), path.join(dir, '.env.example'), 'file');
+    } catch (err) {
+      if (process.platform !== 'win32' || err.code !== 'EPERM') throw err;
+      t.skip('Creating file symlinks is not permitted by this Windows host');
+      return;
+    }
+    const report = inspectRepo(dir);
+    assert.equal(report.env.status, 'unavailable');
+    assert.deepEqual(report.env.skippedFiles, ['.env.example']);
+    assert.deepEqual(report.env.exampleKeys, []);
+    assert.ok(!report.manifests.includes('.env.example'));
+  });
+});
+
+test('dotenv rejects a directory link as an input file', async () => {
+  await withTempFixture({ '.env.example': 'REQUIRED=\n', 'folder/fixture.txt': '' }, (dir) => {
+    fs.symlinkSync(path.join(dir, 'folder'), path.join(dir, '.env'), process.platform === 'win32' ? 'junction' : 'dir');
+    const report = inspectRepo(dir);
+    assert.equal(report.env.status, 'unavailable');
+    assert.deepEqual(report.env.skippedFiles, ['.env']);
+  });
+});
+
+test('shell diagnostics do not copy inline assignment values from scripts, recipes, or workflows', async () => {
+  const inertValue = 'fixture-only-canary';
+  await withTempFixture({
+    'package.json': JSON.stringify({ scripts: {
+      build: `FIRST="/tmp/${inertValue} spaced" EMPTY= SECOND=${inertValue} node -e "0"`,
+      validPrefix: `cross-env VALID="/tmp/${inertValue}" node -e "0"`
+    } }),
+    Makefile: `check:\n\texport SAMPLE='${inertValue} spaced'\n`,
+    '.github/workflows/check.yml': `jobs:\n  check:\n    steps:\n      - run: cargo test && SAMPLE='${inertValue}' node --version\n`
+  }, (dir) => {
+    const report = inspectRepo(dir);
+    const build = report.windowsHazards.filter((hazard) => hazard.location === 'scripts.build');
+    assert.deepEqual(build.map((hazard) => hazard.rule), ['inline-posix-env']);
+    assert.match(build[0].snippet, /FIRST=.*EMPTY=.*SECOND=/);
+    assert.ok(report.windowsHazards.some((hazard) => hazard.rule === 'posix-export'));
+    assert.ok(!report.windowsHazards.some((hazard) => hazard.location === 'scripts.validPrefix'));
+    assert.ok(!JSON.stringify(report).includes(inertValue));
+    assert.ok(!formatInspectReport(report).includes(inertValue));
+  });
+});
+
+test('canonical commands require project evidence and do not copy shell expressions', async () => {
+  await withTempFixture({
+    'package.json': '{}',
+    'tsconfig.json': '{}',
+    'pyproject.toml': '[tool.ruff]\nline-length = 88\n[[tool.uv]]\nmanaged = true\n',
+    'tests/README.md': 'Not a declaration of a test runner',
+    '.github/workflows/check.yml': [
+      'jobs:', '  check:', '    steps:',
+      '      - run: echo build',
+      '      - run: pytest && SAMPLE=fixture-only-canary node --version'
+    ].join('\n')
+  }, (dir) => {
+    const report = inspectRepo(dir);
+    assert.deepEqual(report.packageManagers, [process.platform === 'win32' ? 'npm.cmd' : 'npm', 'pip']);
+    assert.deepEqual(report.commands, {
+      install: process.platform === 'win32' ? 'npm.cmd install' : 'npm install',
+      build: null, typecheck: null, lint: 'python -m ruff check .', test: null
+    });
+    assert.ok(!JSON.stringify(report).includes('fixture-only-canary'));
+  });
+
+  await withTempFixture({ 'uv.lock': 'version = 1\n', 'pnpm-lock.yaml': 'lockfileVersion: 9\n' }, (dir) => {
+    assert.equal(inspectRepo(dir).commands.install, null);
+  });
+});
+
 test('uses npm.cmd on Windows when npm is detected and handles missing .env file', async () => {
   await withTempFixture(
     {
       'package.json': JSON.stringify({
         name: 'npm-service',
+        devDependencies: { typescript: '^5.7.3' },
         scripts: {
           build: 'tsc -p tsconfig.build.json',
           lint: 'biome check .',
@@ -116,7 +253,7 @@ test('uses npm.cmd on Windows when npm is detected and handles missing .env file
       assert.deepEqual(winReport.commands, {
         install: 'npm.cmd install',
         build: 'npm.cmd run build',
-        typecheck: 'npx.cmd tsc --noEmit',
+        typecheck: 'npx.cmd --no-install tsc --noEmit',
         lint: 'npm.cmd run lint',
         test: 'npm.cmd test'
       });
@@ -300,7 +437,7 @@ test('inspects Rust/Cargo, Go/go.mod, and CMake/Makefile repositories', async ()
 
   await withTempFixture(
     {
-      'CMakeLists.txt': 'cmake_minimum_required(VERSION 3.26)\nproject(native_engine LANGUAGES CXX)\n',
+      'CMakeLists.txt': 'cmake_minimum_required(VERSION 3.26)\nproject(native_engine LANGUAGES CXX)\nenable_testing()\n',
       Makefile: 'clean:\n\trm -rf build > /dev/null\n'
     },
     (dir) => {

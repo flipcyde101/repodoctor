@@ -1,5 +1,5 @@
 /**
- * Split a shell command line into top-level segments separated by &&, ||, or ;
+ * Split a shell command line at common command and pipeline separators
  * while respecting single and double quotes.
  *
  * @param {string} command
@@ -35,18 +35,10 @@ export function splitShellSegments(command) {
       current += ch;
       continue;
     }
-    if (!inSingle && !inDouble) {
-      if ((ch === '&' && str[i + 1] === '&') || (ch === '|' && str[i + 1] === '|')) {
-        if (current.trim()) segments.push(current.trim());
-        current = '';
-        i += 1;
-        continue;
-      }
-      if (ch === ';') {
-        if (current.trim()) segments.push(current.trim());
-        current = '';
-        continue;
-      }
+    if (!inSingle && !inDouble && /[;&|\n]/.test(ch)) {
+      if (current.trim()) segments.push(current.trim());
+      current = '';
+      continue;
     }
     current += ch;
   }
@@ -56,6 +48,14 @@ export function splitShellSegments(command) {
   }
   return segments;
 }
+
+function splitShellWords(segment) {
+  // This is token recognition, not a shell parser. Never put raw operands
+  // into the report, including when an unfamiliar shell construct is used.
+  return segment.match(/(?:\\[\s\S]|"(?:\\[\s\S]|[^"\\])*"|'[^']*'|[^\s"'\\])+/g) ?? [];
+}
+
+const ASSIGNMENT = /^([A-Za-z_][A-Za-z0-9_]*)=/;
 
 /**
  * Inspect a single command string for POSIX-only patterns that break on Windows cmd.exe / PowerShell.
@@ -90,117 +90,89 @@ export function detectCommandHazards(command, meta) {
 
   const segments = splitShellSegments(command);
 
-  for (const segment of segments) {
+  for (const rawSegment of segments) {
+    const words = splitShellWords(rawSegment);
+    const exports = words[0] === 'export';
+    const names = [];
+    let offset = exports || words[0] === 'env' ? 1 : 0;
+    for (; offset < words.length; offset += 1) {
+      const match = words[offset].match(ASSIGNMENT);
+      if (!match) break;
+      names.push(match[1]);
+    }
+    if (names.length > 0) {
+      const assignments = names.map((name) => `${name}=<value>`).join(' ');
+      const powershell = names.map((name) => `$env:${name} = '<value>'`).join('; ');
+      pushIssue(
+        exports ? 'posix-export' : 'inline-posix-env',
+        exports ? `export ${assignments}` : assignments,
+        'POSIX environment assignment syntax is not supported by Windows cmd.exe or PowerShell.',
+        `Use ${powershell} in PowerShell, or use cross-env ${assignments} <command> in package scripts.`
+      );
+    }
+
+    const segment = words.filter((word) => !ASSIGNMENT.test(word)).join(' ');
     // Skip inline node -e / python -c code bodies for shell command token checks
     const isInlineEval = /^(?:node|python|python3)\s+(?:-e|-p|-c)\s+/.test(segment);
 
     if (!isInlineEval) {
       // 1. rm -rf / rm -fr / rm -r / rm -f
-      const rmMatch = segment.match(/\brm\s+(-[a-zA-Z]*[rf][a-zA-Z]*)(?:\s+([^\s;&|]+))?/);
-      if (rmMatch) {
-        const target = rmMatch[2] || '<path>';
+      if (/\brm\s+-[a-zA-Z]*[rf][a-zA-Z]*/.test(segment)) {
         pushIssue(
           'posix-rm',
-          rmMatch[0].trim(),
-          `POSIX '${rmMatch[0].trim()}' fails in Windows cmd.exe and PowerShell (Remove-Item rejects '${rmMatch[1]}').`,
-          `Use 'node -e "fs.rmSync('${target}', { recursive: true, force: true })"' in scripts, or 'Remove-Item -Recurse -Force ${target}' in PowerShell.`
+          'rm -r/-f <path>',
+          'POSIX rm flags are not supported by Windows cmd.exe or PowerShell Remove-Item.',
+          "Use Remove-Item -LiteralPath '<path>' with -Recurse or -Force as required, or use Node's fs.rmSync."
         );
       }
 
       // 2. cp -r / cp -R / cp -rf
-      const cpMatch = segment.match(/\bcp\s+(-[a-zA-Z]*[rR][a-zA-Z]*)(?:\s+([^\s;&|]+)\s+([^\s;&|]+))?/);
-      if (cpMatch) {
-        const src = cpMatch[2] || '<src>';
-        const dest = cpMatch[3] || '<dest>';
+      if (/\bcp\s+-[a-zA-Z]*[rR][a-zA-Z]*/.test(segment)) {
         pushIssue(
           'posix-cp',
-          cpMatch[0].trim(),
-          `POSIX '${cpMatch[0].trim()}' fails in Windows cmd.exe and differs from PowerShell Copy-Item.`,
-          `Use 'node -e "fs.cpSync('${src}', '${dest}', { recursive: true })"' in scripts, or 'Copy-Item -Recurse -Force ${src} ${dest}' in PowerShell.`
+          'cp -r <src> <dest>',
+          'POSIX recursive cp flags differ from PowerShell Copy-Item.',
+          "Use Copy-Item -Recurse -LiteralPath '<src>' -Destination '<dest>', or use Node's fs.cpSync."
         );
       }
 
       // 3. mkdir -p
-      const mkdirMatch = segment.match(/\bmkdir\s+-p(?:\s+([^\s;&|]+))?/);
-      if (mkdirMatch) {
-        const dir = mkdirMatch[1] || '<dir>';
+      if (/\bmkdir\s+-p\b/.test(segment)) {
         pushIssue(
           'posix-mkdir-p',
-          mkdirMatch[0].trim(),
+          'mkdir -p <dir>',
           "POSIX 'mkdir -p' creates a literal '-p' folder in cmd.exe or errors in PowerShell.",
-          `Use 'node -e "fs.mkdirSync('${dir}', { recursive: true })"' in scripts, or 'New-Item -ItemType Directory -Force -Path ${dir}' in PowerShell.`
+          "Use New-Item -ItemType Directory -Force -Path '<dir>', or use Node's fs.mkdirSync."
         );
       }
 
       // 4. chmod +x / chmod 755
-      const chmodMatch = segment.match(/\bchmod\s+((?:[ugoa]*[+-][rwxXst]+)|(?:[0-7]{3,4}))(?:\s+([^\s;&|]+))?/);
-      if (chmodMatch) {
-        const target = chmodMatch[2] || '<file>';
+      if (/\bchmod\s+(?:[ugoa]*[+-][rwxXst]+|[0-7]{3,4})/.test(segment)) {
         pushIssue(
           'posix-chmod',
-          chmodMatch[0].trim(),
-          `POSIX '${chmodMatch[0].trim()}' is unavailable in Windows cmd.exe and PowerShell.`,
-          `Invoke the interpreter directly (for example 'node ${target}'), or set Git permissions with 'git update-index --chmod=+x ${target}'.`
+          'chmod <mode> <file>',
+          'POSIX chmod is unavailable in Windows cmd.exe and PowerShell.',
+          "Invoke the interpreter directly (for example node '<file>'), or set executable permissions in Git."
         );
       }
 
       // 5. ln -s
-      const lnMatch = segment.match(/\bln\s+-[a-zA-Z]*s[a-zA-Z]*(?:\s+([^\s;&|]+)\s+([^\s;&|]+))?/);
-      if (lnMatch) {
+      if (/\bln\s+-[a-zA-Z]*s[a-zA-Z]*/.test(segment)) {
         pushIssue(
           'posix-ln-s',
-          lnMatch[0].trim(),
-          `POSIX '${lnMatch[0].trim()}' is unavailable in Windows cmd.exe and PowerShell.`,
+          'ln -s <target> <link>',
+          'POSIX ln -s is unavailable in Windows cmd.exe and PowerShell.',
           "Use 'New-Item -ItemType SymbolicLink -Path <link> -Target <target>' in PowerShell or 'fs.symlinkSync' in Node.js."
         );
       }
     }
 
-    // 6. Inline POSIX env assignment: KEY=val cmd (excluding cross-env)
-    if (!/^cross-env\b/.test(segment)) {
-      const envPrefixMatch = segment.match(
-        /^(?:export\s+)?((?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s;&|]+)\s+)+)([^\s;&|=][^\s;&|]*.*)$/
-      );
-      if (envPrefixMatch) {
-        const rawPairs = envPrefixMatch[1].trim();
-        const restCmd = envPrefixMatch[2].trim();
-        const pairList = rawPairs.match(/[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s]+)/g) || [rawPairs];
-        const psExports = pairList
-          .map((pair) => {
-            const eq = pair.indexOf('=');
-            const k = pair.slice(0, eq);
-            const v = pair.slice(eq + 1).replace(/^["']|["']$/g, '');
-            return `$env:${k} = '${v}'`;
-          })
-          .join('; ');
-        pushIssue(
-          'inline-posix-env',
-          `${rawPairs} ${restCmd.split(/\s+/)[0]}`,
-          `Inline POSIX environment assignment '${rawPairs}' before a command fails in Windows cmd.exe and PowerShell.`,
-          `Use 'cross-env ${rawPairs} ${restCmd}' in package.json, or '${psExports}; ${restCmd}' in PowerShell.`
-        );
-      } else {
-        const exportOnlyMatch = segment.match(/^export\s+([A-Za-z_][A-Za-z0-9_]*)=(.+)$/);
-        if (exportOnlyMatch) {
-          const k = exportOnlyMatch[1];
-          const v = exportOnlyMatch[2].trim().replace(/^["']|["']$/g, '');
-          pushIssue(
-            'posix-export',
-            segment,
-            `POSIX 'export ${k}=...' fails in Windows cmd.exe and PowerShell.`,
-            `Use '$env:${k} = ''${v}''' in PowerShell.`
-          );
-        }
-      }
-    }
-
-    // 7. Hardcoded /tmp paths
-    const tmpMatch = segment.match(/(?:^|[\s"'=:(])(\/tmp(?:\/[^\s"';&|)]*)?)(?=$|[\s"';&|)])/);
-    if (tmpMatch) {
+    // Hardcoded /tmp paths
+    if (/(?:^|[\s"'=:(])\/tmp(?:\/[^\s"';&|)]*)?(?=$|[\s"';&|)])/.test(segment)) {
       pushIssue(
         'posix-tmp-path',
-        tmpMatch[1],
-        `Hardcoded POSIX temporary path '${tmpMatch[1]}' is not portable to Windows drives.`,
+        '/tmp[/<path>]',
+        'Hardcoded POSIX temporary paths are not portable to Windows drives.',
         "Use 'os.tmpdir()' in Node.js, 'tempfile.gettempdir()' in Python, or '$env:TEMP' in PowerShell."
       );
     }
