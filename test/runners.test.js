@@ -324,6 +324,7 @@ test('duplicate receipt keys block dispatch and a clean receipt can be retried',
     assert.equal(code, 1, member);
     assert.equal(report.status, 'error');
     assert.equal(report.error.code, 'duplicate_key');
+    assert.equal(report.error.message, 'Use unique object keys in evidence.', member);
     assert.equal(report.bestRunner, undefined);
   }
   f.save('copy', pass);
@@ -339,6 +340,7 @@ test('duplicate keys are scoped to each object and quoted text is never a key', 
   const result = f.run('--requirements', needs);
   assert.equal(result.code, 1);
   assert.equal(result.report.error.code, 'duplicate_key');
+  assert.equal(result.report.error.message, 'Use unique object keys in requirements.');
   f.source('package.json', {
     engines: { node: '>=22' }, volta: { node: process.versions.node },
     scripts: { test: 'text {"node":1,"node":2} with a backslash \\' }
