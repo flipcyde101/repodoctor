@@ -15,7 +15,7 @@ const local = {
 };
 const remote = { ...local, id: 'other', kind: 'remote' };
 
-function invoke(args) {
+function captureCli(args) {
   let stdout = '';
   let stderr = '';
   const code = runCli(args, {
@@ -23,6 +23,11 @@ function invoke(args) {
     stderr: { write: (s) => { stderr += s; } }
   });
   assert.equal(stderr, '');
+  return { code, stdout };
+}
+
+function invoke(args) {
+  const { code, stdout } = captureCli(args);
   return { code, report: JSON.parse(stdout) };
 }
 
@@ -67,6 +72,42 @@ function hasGap(report, code, subject, id = 'home') {
   assert.ok(row.gaps.some((g) => g.code === code && (!subject || g.subject === subject)),
     'expected ' + code + ' for ' + id + ' in ' + JSON.stringify(row.gaps));
 }
+
+for (const flag of ['--help', '-h']) {
+  test('runners ' + flag + ' shows runner usage without an inventory', () => {
+    const { code, stdout } = captureCli(['runners', flag]);
+    assert.equal(code, 0);
+    assert.match(stdout, /repodoctor runners \[repoDir\] --inventory <file>/);
+    assert.match(stdout, /--rehearse <local-id>/);
+  });
+}
+
+for (const flag of ['--version', '-v']) {
+  test('runners ' + flag + ' prints only the package version without an inventory', () => {
+    const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+    const { code, stdout } = captureCli(['runners', flag]);
+    assert.equal(code, 0);
+    assert.equal(stdout, pkg.version + '\n');
+  });
+}
+
+test('runners rejects a second checkout, unknown options and malformed option values', (t) => {
+  const f = fixture(t);
+  const requirements = f.save('needs.json', { schemaVersion: 1, memoryMiB: 1024 });
+  for (const [args, message] of [
+    [[f.file('test checkout')], 'Specify only one repository directory.'],
+    [['--unknown', requirements], 'Unknown runners option.'],
+    [['-xrequirements', requirements], 'Unknown runners option.'],
+    [['--requirements'], 'Provide a value for --requirements.'],
+    [['--requirements='], 'Provide a value for --requirements.'],
+    [['--requirements', '--json'], 'Provide a value for --requirements.']
+  ]) {
+    const { code, report } = f.run(...args);
+    assert.equal(code, 1, args.join(' '));
+    assert.equal(report.status, 'error');
+    assert.deepEqual(report.error, { code: 'invalid_arguments', message }, args.join(' '));
+  }
+});
 
 test('static plan reads manifests, intersects constraints and explains every gap', (t) => {
   const f = fixture(t);
