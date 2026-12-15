@@ -32,6 +32,30 @@ export function readText(file, label, optional = false) {
   return fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
 }
 
+// JSON.parse validates syntax but discards earlier duplicate members. Walk the
+// validated text so escapes and punctuation inside strings stay inside strings.
+function checkUniqueKeys(text, label) {
+  const scopes = [];
+  for (let i = 0; i < text.length; i += 1) {
+    if (text[i] === '{') scopes.push(new Set());
+    else if (text[i] === '}') scopes.pop();
+    else if (text[i] === '"') {
+      const start = i;
+      for (i += 1; i < text.length && text[i] !== '"'; i += 1) {
+        if (text[i] === '\\') i += 1;
+      }
+      let next = i + 1;
+      while (next < text.length && ' \t\r\n'.includes(text[next])) next += 1;
+      if (text[next] !== ':') continue;
+
+      const key = JSON.parse(text.slice(start, i + 1));
+      const keys = scopes.at(-1);
+      requireInput(!keys.has(key), 'duplicate_key', 'Use unique object keys in ' + label + '.');
+      keys.add(key);
+    }
+  }
+}
+
 export function parseDocument(text, label) {
   let value;
   try {
@@ -40,6 +64,7 @@ export function parseDocument(text, label) {
     requireInput(false, 'invalid_json', `Correct the JSON in ${label}.`);
   }
   requireInput(object(value), 'invalid_schema', `Expected an object in ${label}.`);
+  checkUniqueKeys(text, label);
   return value;
 }
 

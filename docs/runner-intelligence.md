@@ -71,6 +71,7 @@ Pass `--inventory <file>`. JSON paths are relative to the caller's working direc
 - Give each machine a stable ID. Update `environmentId` whenever its image, configuration or inputs outside this checkout change. Use Node platform and architecture names, such as `win32`, `linux`, `darwin`, `x64` and `arm64`. Supply `arch` and a numeric `osVersion` when required.
 - Report available memory and free checkout disk space in whole MiB. Supply installed versions as numeric strings in `tools` and `dependencies`. Missing facts, unknown versions and insufficient resources block a match. Local OS, reported architecture and reported Node version must agree with this process. Other inventory facts are trusted operator measurements. Refresh them before dispatch.
 - Keep job commands out of inventory. Unknown fields, duplicate runner IDs and multiple local machines are input errors.
+- Each JSON object must have unique keys, including nested objects and names written with Unicode escapes. On `duplicate_key`, correct the source document or obtain a clean receipt before retrying.
 
 ## Job requirements
 

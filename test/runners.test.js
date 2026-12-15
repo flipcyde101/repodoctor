@@ -308,6 +308,46 @@ test('expired, future, malformed, ambiguous and inconsistent successes fail clos
   assert.equal(f.verify('wrong', cmd).report.error.code, 'unsupported_schema');
 });
 
+test('duplicate receipt keys block dispatch and a clean receipt can be retried', (t) => {
+  const f = fixture(t);
+  const run = f.rehearse('pass');
+  assert.equal(run.code, 0);
+  const pass = run.report.baseline;
+  for (const member of [
+    '"status":"failed"',
+    '"commandHash":"wrong"',
+    '"command\\u0048ash" : "wrong"',
+    '"extra":[{"state":1,"st\\u0061te":2}]'
+  ]) {
+    f.save('copy', '{' + member + ',' + JSON.stringify(pass).slice(1));
+    const { code, report } = f.verify('copy');
+    assert.equal(code, 1, member);
+    assert.equal(report.status, 'error');
+    assert.equal(report.error.code, 'duplicate_key');
+    assert.equal(report.bestRunner, undefined);
+  }
+  f.save('copy', pass);
+  const retry = f.verify('copy');
+  assert.equal(retry.code, 0);
+  assert.equal(retry.report.bestRunner, 'home');
+  assert.equal(fs.readFileSync(f.file('runs'), 'utf8'), '1');
+});
+
+test('duplicate keys are scoped to each object and quoted text is never a key', (t) => {
+  const f = fixture(t);
+  const needs = f.save('needs.json', '{"schemaVersion":1,"tools":{"node":"99","n\\u006fde":"*"}}');
+  const result = f.run('--requirements', needs);
+  assert.equal(result.code, 1);
+  assert.equal(result.report.error.code, 'duplicate_key');
+  f.source('package.json', {
+    engines: { node: '>=22' }, volta: { node: process.versions.node },
+    scripts: { test: 'text {"node":1,"node":2} with a backslash \\' }
+  });
+  const plan = f.run();
+  assert.equal(plan.code, 2);
+  assert.deepEqual(plan.report.runners.map((r) => r.compatible), [true, true]);
+});
+
 test('remote runners need supplied evidence and eligible ties use memory, disk, then ordinal ID', (t) => {
   const f = fixture(t);
   const cmd = ['--', 'node', '-e', 'process.exit(0)'];
