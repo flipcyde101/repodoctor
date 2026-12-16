@@ -45,7 +45,7 @@ export function parseRange(range) {
   const groups = [];
   for (const clause of range.split('||')) {
     if (!clause.trim() || /(^|,)\s*(,|$)/.test(clause)) return null;
-    const tokens = clause.trim().replace(/([<>=~^])\s+(?=v?\d)/g, '$1').split(/\s*,\s*|\s+/);
+    const tokens = clause.trim().replace(/([<>=~^])\s+(?=v?\d)/g, '$1').split(/[\s,]+/);
     const checks = tokens.map(comparator);
     if (checks.includes(null)) return null;
     groups.push(checks);

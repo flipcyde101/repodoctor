@@ -10,8 +10,9 @@ const isRevision = (v) => typeof v === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64
 const directory = (file) => fs.lstatSync(file, { throwIfNoEntry: false })?.isDirectory();
 
 export function digest(value) {
+  // Preserve UTF-16 code-unit order across locales and existing receipts.
   const canonical = JSON.stringify(value, (_, v) => object(v)
-    ? Object.fromEntries(Object.keys(v).sort().map((key) => [key, v[key]])) : v);
+    ? Object.fromEntries(Object.keys(v).sort((a, b) => Number(a > b) - Number(a < b)).map((key) => [key, v[key]])) : v);
   return createHash('sha256').update(canonical).digest('hex');
 }
 

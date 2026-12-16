@@ -17,7 +17,7 @@ function firstLine(text) {
 
 function toml(text) {
   // Older versions of the shared lightweight parser use plain objects for tables.
-  for (const [, section] of text.matchAll(/^\s*\[([^\]]+)\]/gm)) {
+  for (const [, section] of text.matchAll(/^[ \t]*\[([^\]\r\n]+)\]/gm)) {
     requireInput(!Object.hasOwn(Object.prototype, section.trim()), 'invalid_manifest', 'Unsupported TOML table name.');
   }
   return parseMinimalToml(text).sections;
@@ -89,9 +89,9 @@ export function deriveRequirements(root, overrides = {}) {
   }
 
   const pythonDependency = (line) => {
-    const match = typeof line === 'string' && /^([\w.-]+)\s*(.*)$/.exec(line.trim());
+    const match = typeof line === 'string' && /^[\w.-]+/.exec(line.trim());
     if (!match) job.unresolved.push('python_dependency');
-    else dependency(`pypi:${match[1].toLowerCase().replace(/[_.-]+/g, '-')}`, match[2] || '*');
+    else dependency(`pypi:${match[0].toLowerCase().replace(/[_.-]+/g, '-')}`, line.trim().slice(match[0].length).trimStart() || '*');
   };
   const py = read('pyproject.toml');
   const requirements = read('requirements.txt');

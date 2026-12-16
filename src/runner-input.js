@@ -36,19 +36,23 @@ export function readText(file, label, optional = false) {
 // validated text so escapes and punctuation inside strings stay inside strings.
 function checkUniqueKeys(text, label) {
   const scopes = [];
-  for (let i = 0; i < text.length; i += 1) {
+  let cursor = 0;
+  while (cursor < text.length) {
+    const i = cursor++;
     if (text[i] === '{') scopes.push(new Set());
     else if (text[i] === '}') scopes.pop();
     else if (text[i] === '"') {
       const start = i;
-      for (i += 1; i < text.length && text[i] !== '"'; i += 1) {
-        if (text[i] === '\\') i += 1;
+      let end = start + 1;
+      while (end < text.length && text[end] !== '"') {
+        end += text[end] === '\\' ? 2 : 1;
       }
-      let next = i + 1;
+      cursor = end + 1;
+      let next = cursor;
       while (next < text.length && ' \t\r\n'.includes(text[next])) next += 1;
       if (text[next] !== ':') continue;
 
-      const key = JSON.parse(text.slice(start, i + 1));
+      const key = JSON.parse(text.slice(start, cursor));
       const keys = scopes.at(-1);
       requireInput(!keys.has(key), 'duplicate_key', 'Use unique object keys in ' + label + '.');
       keys.add(key);
